@@ -20,6 +20,7 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 temp_avatars = {}
 temp_master_data = {}
+temp_assign_lists = {}
 
 # --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
 def get_mention(name, tg_id):
@@ -1480,6 +1481,176 @@ def toggle_checklist_chat(call):
     
     # Обновляем сообщение
     show_checklist_chat(call)
+
+# --- СИСТЕМА ЗАДАЧ В БОТЕ (ПОЛНАЯ ВЕРСИЯ) ---
+
+# Словарь для хранения списков исполнителей (чтобы не ломать лимит кнопок)
+temp_assign_lists = {}
+
+def get_mention(name, tg_id):
+    if not tg_id: return name
+    return f"<a href='tg://user?id={tg_id}'>{name}</a>"
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('t_view:'))
+def view_task_chat(call):
+    bot.answer_callback_query(call.id)
+    try:
+        task_id = call.data.split(':')[1]
+        
+        res = supabase.table('tasks').select('*, task_assignees(*, users(name, telegram_id))').eq('id', task_id).execute()
+        if not res.data: 
+            return bot.send_message(call.message.chat.id, "Задача не найдена.")
+        task = res.data[0]
+        
+        assignees_list = []
+        for a in task.get('task_assignees', []):
+            if a.get('users'):
+                assignees_list.append(get_mention(a['users']['name'], a['users'].get('telegram_id')))
+        assignees = ", ".join(assignees_list) if assignees_list else "Нет"
+        
+        comm_res = supabase.table('communities').select('board_columns').eq('id', task['community_id']).execute()
+        cols = ['open', 'in_progress', 'review', 'completed']
+        if comm_res.data and comm_res.data[0].get('board_columns'):
+            cols = comm_res.data[0]['board_columns']
+            
+        status_ru = {'open': 'Открыта', 'in_progress': 'В работе', 'review': 'На проверке', 'completed': 'Завершена'}.get(task.get('status', ''), task.get('status', 'Неизвестно'))
+        
+        text = f"📌 <b>{task['title']}</b>\n"
+        text += f"Статус: {status_ru}\n"
+        text += f"Баллы: {task.get('points', 0)}\n"
+        text += f"Исполнители: {assignees}\n\n"
+        if task.get('description'):
+            text += f"<i>{task['description']}</i>"
+            
+        markup = types.InlineKeyboardMarkup()
+        
+        if task.get('status') == 'open':
+            markup.add(types.InlineKeyboardButton("✋ Взять в работу", callback_data=f"t_take:{task_id}"))
+        elif task.get('status') == 'in_progress':
+            markup.add(types.InlineKeyboardButton("📤 На проверку", callback_data=f"t_submit:{task_id}"))
+        elif task.get('status') == 'review':
+            markup.add(types.InlineKeyboardButton("✅ Принять", callback_data=f"t_accept:{task_id}"))
+            markup.add(types.InlineKeyboardButton("❌ Вернуть в работу", callback_data=f"t_reject:{task_id}"))
+
+        markup.add(types.InlineKeyboardButton("🔄 Изменить статус", callback_data=f"t_status:{task_id}"))
+
+        row2 = []
+        checklist = supabase.table('checklist_items').select('id').eq('task_id', task_id).is_('deleted_at', 'null').execute()
+        if checklist.data:
+            row2.append(types.InlineKeyboardButton("📝 Чек-лист", callback_data=f"t_check:{task_id}"))
+        row2.append(types.InlineKeyboardButton("👥 Назначить", callback_data=f"t_assign:{task_id}"))
+        markup.row(*row2)
+            
+        markup.add(types.InlineKeyboardButton("⬅️ Назад к задачам", callback_data="t_back"))
+        
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, parse_mode='HTML', reply_markup=markup)
+    except Exception as e:
+        bot.send_message(call.message.chat.id, f"💥 Ошибка: {str(e)}")
+
+@bot.callback_query_handler(func=lambda call: call.data == 't_back')
+def back_to_tasks(call):
+    bot.answer_callback_query(call.id)
+    show_tasks(call.message)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('t_take:'))
+def take_task_chat(call):
+    bot.answer_callback_query(call.id)
+    task_id = call.data.split(':')[1]
+    u_res = supabase.table('users').select('id').eq('telegram_id', call.from_user.id).execute()
+    if not u_res.data:
+        return bot.answer_callback_query(call.id, "Ошибка: ты не зарегистрирован. Зайди на сайт.", show_alert=True)
+    user_id = u_res.data[0]['id']
+    
+    supabase.table('task_assignees').upsert({'task_id': task_id, 'user_id': user_id, 'status': 'in_progress'}, on_conflict='task_id,user_id').execute()
+    supabase.table('tasks').update({'status': 'in_progress'}).eq('id', task_id).execute()
+    call.data = f"t_view:{task_id}"
+    view_task_chat(call)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('t_submit:'))
+def submit_task_chat(call):
+    bot.answer_callback_query(call.id)
+    task_id = call.data.split(':')[1]
+    u_res = supabase.table('users').select('id').eq('telegram_id', call.from_user.id).execute()
+    user_id = u_res.data[0]['id'] if u_res.data else None
+    supabase.table('tasks').update({'status': 'review', 'completed_by_id': user_id}).eq('id', task_id).execute()
+    call.data = f"t_view:{task_id}"
+    view_task_chat(call)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('t_reject:'))
+def reject_task_chat(call):
+    bot.answer_callback_query(call.id)
+    task_id = call.data.split(':')[1]
+    supabase.table('tasks').update({'status': 'in_progress', 'completed_by_id': None}).eq('id', task_id).execute()
+    call.data = f"t_view:{task_id}"
+    view_task_chat(call)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('t_status:'))
+def change_status_menu(call):
+    bot.answer_callback_query(call.id)
+    task_id = call.data.split(':')[1]
+    task = supabase.table('tasks').select('community_id').eq('id', task_id).execute().data[0]
+    comm = supabase.table('communities').select('board_columns').eq('id', task['community_id']).execute().data[0]
+    cols = comm.get('board_columns') or ['open', 'in_progress', 'review', 'completed']
+    
+    markup = types.InlineKeyboardMarkup()
+    for col in cols:
+        label = {'open': 'Открыта', 'in_progress': 'В работе', 'review': 'На проверке', 'completed': 'Завершена'}.get(col, col)
+        markup.add(types.InlineKeyboardButton(label, callback_data=f"t_setstatus:{task_id}:{col}"))
+    markup.add(types.InlineKeyboardButton("⬅️ Назад", callback_data=f"t_view:{task_id}"))
+    bot.edit_message_text("Выбери новый статус:", call.message.chat.id, call.message.message_id, reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('t_setstatus:'))
+def change_status_do(call):
+    bot.answer_callback_query(call.id)
+    parts = call.data.split(':')
+    task_id, new_status = parts[1], parts[2]
+    supabase.table('tasks').update({'status': new_status, 'board_column': new_status}).eq('id', task_id).execute()
+    call.data = f"t_view:{task_id}"
+    view_task_chat(call)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('t_assign:'))
+def assign_task_menu(call):
+    bot.answer_callback_query(call.id)
+    task_id = call.data.split(':')[1]
+    t_res = supabase.table('tasks').select('community_id').eq('id', task_id).execute()
+    comm_id = t_res.data[0]['community_id']
+    members = supabase.table('memberships').select('user_id, users(name)').eq('community_id', comm_id).is_('deleted_at', 'null').execute()
+    
+    if not members.data:
+        return bot.send_message(call.message.chat.id, "В сообществе нет участников.")
+        
+    markup = types.InlineKeyboardMarkup()
+    temp_assign_lists[task_id] = []
+    for idx, m in enumerate(members.data):
+        if m.get('users'):
+            temp_assign_lists[task_id].append(m['user_id'])
+            markup.add(types.InlineKeyboardButton(m['users']['name'], callback_data=f"t_doassign:{task_id}:{idx}"))
+    markup.add(types.InlineKeyboardButton("⬅️ Назад", callback_data=f"t_view:{task_id}"))
+    bot.edit_message_text("Кого назначить исполнителем?", call.message.chat.id, call.message.message_id, reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('t_doassign:'))
+def assign_task_do(call):
+    bot.answer_callback_query(call.id)
+    parts = call.data.split(':')
+    task_id, idx = parts[1], int(parts[2])
+    user_list = temp_assign_lists.get(task_id, [])
+    
+    if idx >= len(user_list):
+        return bot.answer_callback_query(call.id, "Ошибка: список устарел.", show_alert=True)
+    user_id = user_list[idx]
+    
+    try:
+        supabase.table('task_assignees').upsert({'task_id': task_id, 'user_id': user_id, 'status': 'in_progress'}, on_conflict='task_id,user_id').execute()
+        supabase.table('tasks').update({'status': 'in_progress'}).eq('id', task_id).execute()
+        
+        u_info = supabase.table('users').select('name, telegram_id').eq('id', user_id).execute().data[0]
+        mention = get_mention(u_info['name'], u_info['telegram_id'])
+        bot.send_message(call.message.chat.id, f"👤 Задача назначена на {mention}", parse_mode='HTML')
+    except Exception as e:
+        bot.send_message(call.message.chat.id, f"Ошибка: {e}")
+        
+    call.data = f"t_view:{task_id}"
+    view_task_chat(call)
 
 class DummyHandler(BaseHTTPRequestHandler):
     def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b"Bot is alive")
