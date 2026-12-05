@@ -22,6 +22,10 @@ temp_avatars = {}
 temp_master_data = {}
 
 # --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
+def get_mention(name, tg_id):
+    if not tg_id: return name
+    return f"<a href='tg://user?id={tg_id}'>{name}</a>"
+
 def get_status_ru(status):
     return {'alive': 'жив', 'wounded': 'ранен', 'dead': 'мертв'}.get(status, status)
 
@@ -1388,50 +1392,32 @@ def show_tasks(message):
     except Exception as e:
         bot.reply_to(message, f"💥 Ошибка при поиске задач: {str(e)}")
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith('t_view:'))
-def view_task_chat(call):
+@bot.callback_query_handler(func=lambda call: call.data.startswith('t_status:'))
+def change_status_menu(call):
     bot.answer_callback_query(call.id)
-    try:
-        task_id = call.data.split(':')[1]
+    task_id = call.data.split(':')[1]
+    
+    task = supabase.table('tasks').select('community_id').eq('id', task_id).execute().data[0]
+    comm = supabase.table('communities').select('board_columns').eq('id', task['community_id']).execute().data[0]
+    cols = comm.get('board_columns') or ['open', 'in_progress', 'review', 'completed']
+    
+    markup = types.InlineKeyboardMarkup()
+    for col in cols:
+        label = {'open': 'Открыта', 'in_progress': 'В работе', 'review': 'На проверке', 'completed': 'Завершена'}.get(col, col)
+        markup.add(types.InlineKeyboardButton(label, callback_data=f"t_setstatus:{task_id}:{col}"))
         
-        res = supabase.table('tasks').select('*, task_assignees(*, users(name))').eq('id', task_id).execute()
-        if not res.data: return
-        task = res.data[0]
-        
-        assignees = ", ".join([a['users']['name'] for a in task.get('task_assignees', []) if a.get('users')]) if task.get('task_assignees') else "Нет"
-        status_ru = {'open': 'Открыта', 'in_progress': 'В работе', 'review': 'На проверке', 'completed': 'Завершена'}.get(task.get('status', ''), task.get('status', 'Неизвестно'))
-        
-        text = f"📌 <b>{task['title']}</b>\n"
-        text += f"Статус: {status_ru}\n"
-        text += f"Баллы: {task.get('points', 0)}\n"
-        text += f"Исполнители: {assignees}\n\n"
-        if task.get('description'):
-            text += f"<i>{task['description']}</i>"
-            
-        markup = types.InlineKeyboardMarkup()
-        
-        # Основные действия
-        if task.get('status') == 'open':
-            markup.add(types.InlineKeyboardButton("✋ Взять в работу", callback_data=f"t_take:{task_id}"))
-        elif task.get('status') == 'in_progress':
-            markup.add(types.InlineKeyboardButton("📤 На проверку", callback_data=f"t_submit:{task_id}"))
-        elif task.get('status') == 'review':
-            markup.add(types.InlineKeyboardButton("✅ Принять", callback_data=f"t_accept:{task_id}"))
-            markup.add(types.InlineKeyboardButton("❌ Вернуть в работу", callback_data=f"t_reject:{task_id}"))
+    markup.add(types.InlineKeyboardButton("⬅️ Назад", callback_data=f"t_view:{task_id}"))
+    bot.edit_message_text("Выбери новый статус:", call.message.chat.id, call.message.message_id, reply_markup=markup)
 
-        # Дополнительные действия
-        row2 = []
-        checklist = supabase.table('checklist_items').select('id').eq('task_id', task_id).is_('deleted_at', 'null').execute()
-        if checklist.data:
-            row2.append(types.InlineKeyboardButton("📝 Чек-лист", callback_data=f"t_check:{task_id}"))
-        row2.append(types.InlineKeyboardButton("👥 Назначить", callback_data=f"t_assign:{task_id}"))
-        markup.row(*row2)
-            
-        markup.add(types.InlineKeyboardButton("⬅️ Назад к задачам", callback_data="t_back"))
-        
-        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, parse_mode='HTML', reply_markup=markup)
-    except Exception as e:
-        bot.send_message(call.message.chat.id, f"💥 Ошибка при открытии задачи: {str(e)}")
+@bot.callback_query_handler(func=lambda call: call.data.startswith('t_setstatus:'))
+def change_status_do(call):
+    bot.answer_callback_query(call.id)
+    parts = call.data.split(':')
+    task_id, new_status = parts[1], parts[2]
+    
+    supabase.table('tasks').update({'status': new_status, 'board_column': new_status}).eq('id', task_id).execute()
+    call.data = f"t_view:{task_id}"
+    view_task_chat(call)
         
 @bot.callback_query_handler(func=lambda call: call.data == 't_back')
 def back_to_tasks(call):
@@ -1550,19 +1536,20 @@ def assign_task_menu(call):
     bot.answer_callback_query(call.id)
     task_id = call.data.split(':')[1]
     
-    # Находим сообщество по задаче
     t_res = supabase.table('tasks').select('community_id').eq('id', task_id).execute()
     comm_id = t_res.data[0]['community_id']
     
-    # Берем участников этого сообщества
     members = supabase.table('memberships').select('user_id, users(name)').eq('community_id', comm_id).is_('deleted_at', 'null').execute()
     if not members.data:
         return bot.send_message(call.message.chat.id, "В сообществе нет участников.")
         
     markup = types.InlineKeyboardMarkup()
-    for m in members.data:
+    temp_assign_lists[task_id] = []
+    
+    for idx, m in enumerate(members.data):
         if m.get('users'):
-            markup.add(types.InlineKeyboardButton(m['users']['name'], callback_data=f"t_doassign:{task_id}:{m['user_id']}"))
+            temp_assign_lists[task_id].append(m['user_id'])
+            markup.add(types.InlineKeyboardButton(m['users']['name'], callback_data=f"t_doassign:{task_id}:{idx}"))
             
     markup.add(types.InlineKeyboardButton("⬅️ Назад", callback_data=f"t_view:{task_id}"))
     bot.edit_message_text("Кого назначить исполнителем?", call.message.chat.id, call.message.message_id, reply_markup=markup)
@@ -1571,21 +1558,31 @@ def assign_task_menu(call):
 def assign_task_do(call):
     bot.answer_callback_query(call.id)
     parts = call.data.split(':')
-    task_id, user_id = parts[1], parts[2]
+    task_id, idx = parts[1], int(parts[2])
+    
+    user_list = temp_assign_lists.get(task_id, [])
+    if idx >= len(user_list):
+        return bot.answer_callback_query(call.id, "Ошибка: список устарел, откройте задачу заново.", show_alert=True)
+    
+    user_id = user_list[idx]
     
     try:
-        # Добавляем в исполнители
         supabase.table('task_assignees').upsert({'task_id': task_id, 'user_id': user_id, 'status': 'in_progress'}, on_conflict='task_id,user_id').execute()
-        # Меняем статус задачи
         supabase.table('tasks').update({'status': 'in_progress'}).eq('id', task_id).execute()
-        bot.answer_callback_query(call.id, "Исполнитель назначен!", show_alert=True)
-    except Exception as e:
-        bot.answer_callback_query(call.id, f"Ошибка: {e}", show_alert=True)
         
-    # Возвращаемся к карточке задачи
+        # Получаем данные назначенного для тега
+        u_info = supabase.table('users').select('name, telegram_id').eq('id', user_id).execute().data[0]
+        mention = get_mention(u_info['name'], u_info['telegram_id'])
+        
+        # Отправляем сообщение в чат с тегом
+        bot.send_message(call.message.chat.id, f"👤 Задача назначена на {mention}", parse_mode='HTML')
+        
+    except Exception as e:
+        bot.send_message(call.message.chat.id, f"Ошибка: {e}")
+        
     call.data = f"t_view:{task_id}"
     view_task_chat(call)
-
+    
 # --- ОТКЛОНЕНИЕ ЗАДАЧИ ---
 @bot.callback_query_handler(func=lambda call: call.data.startswith('t_reject:'))
 def reject_task_chat(call):
