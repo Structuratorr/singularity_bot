@@ -1492,6 +1492,51 @@ class DummyHandler(BaseHTTPRequestHandler):
     def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b"Bot is alive")
     def do_HEAD(self): self.send_response(200); self.end_headers()
 
+@bot.message_handler(commands=['newtask'])
+def create_task_chat(message):
+    comm = get_community_by_chat(message.chat.id)
+    if not comm:
+        return bot.reply_to(message, "⚠️ Этот чат не привязан к сообществу. Напиши `/bind Название`.")
+        
+    # Проверяем, является ли человек лидером или админом
+    # (Для простоты проверяем MASTER_TG_ID и тех, у кого есть членство с ролью leader в этом сообществе)
+    u_res = supabase.table('users').select('id').eq('telegram_id', message.from_user.id).execute()
+    if not u_res.data:
+        return bot.reply_to(message, "⛔ Тебя нет в базе. Зайди на портал.")
+    user_id = u_res.data[0]['id']
+    
+    if message.from_user.id != MASTER_TG_ID:
+        role_res = supabase.table('memberships').select('role').eq('user_id', user_id).eq('community_id', comm['id']).execute()
+        if not role_res.data or not role_res.data[0]['role'].startswith('leader'):
+            return bot.reply_to(message, "⛔ Только лидер сообщества или Мастер могут создавать задачи.")
+
+    # Парсим текст: /newtask Название | Описание | Баллы
+    try:
+        args = message.text.replace('/newtask', '').split('|')
+        title = args[0].strip()
+        if not title: raise ValueError
+        description = args[1].strip() if len(args) > 1 else ""
+        points = int(args[2].strip()) if len(args) > 2 else 1
+    except:
+        return bot.reply_to(message, "⚠️ Формат: `/newtask Название | Описание | Баллы`\nПример: `/newtask Полить цветы | В кабинете | 3`", parse_mode='Markdown')
+
+    task_id = str(uuid.uuid4())
+    task_data = {
+        'id': task_id,
+        'community_id': comm['id'],
+        'title': title,
+        'description': description,
+        'points': points,
+        'creator_id': user_id,
+        'status': 'open'
+    }
+    
+    try:
+        supabase.table('tasks').insert(task_data).execute()
+        bot.reply_to(message, f"✅ <b>Задача создана!</b>\n\n📌 {title}\n📝 {description or 'Без описания'}\n⭐️ Баллы: {points}", parse_mode='HTML')
+    except Exception as e:
+        bot.reply_to(message, f"💥 Ошибка при создании: {str(e)}")
+
 def run_server():
     port = int(os.environ.get("PORT", 8080))
     HTTPServer(('0.0.0.0', port), DummyHandler).serve_forever()
