@@ -1774,6 +1774,7 @@ threading.Thread(target=run_server, daemon=True).start()
 print("Бот запущен...")
 while True:
     try:
+        bot.remove_webhook()
         bot.infinity_polling(timeout=10, long_polling_timeout=5)
     except Exception as e:
         print(f"Критическая ошибка сети: {e}. Перезапуск через 5 секунд...")
