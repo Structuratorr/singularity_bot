@@ -1770,12 +1770,11 @@ def run_server():
 
 threading.Thread(target=run_server, daemon=True).start()
 
-# --- ЗАПУСК С ЗАЩИТОЙ ОТ ПАДЕНИЙ ---
+# --- ЗАПУСК ---
+try:
+    bot.remove_webhook()
+except Exception as e:
+    print(f"Ошибка сброса вебхука: {e}")
+
 print("Бот запущен...")
-while True:
-    try:
-        bot.remove_webhook()
-        bot.infinity_polling(timeout=10, long_polling_timeout=5)
-    except Exception as e:
-        print(f"Критическая ошибка сети: {e}. Перезапуск через 5 секунд...")
-        time.sleep(5)
+bot.infinity_polling(timeout=30, long_polling_timeout=25)
